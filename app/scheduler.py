@@ -11,9 +11,13 @@ Design goals
   chunk results are committed by index, independent of arrival order.
 * A document is delivered only after every chunk has been collected; its
   vector is the mean of all valid token vectors, L2-normalised.
-* Short, newly submitted documents can complete while a long document is
-  still being processed: fresh tickets are prioritised during batch
-  assembly, while a reserved slot guarantees long tickets keep draining.
+* Short, newly submitted documents complete while a long document is
+  still being processed.  Tickets are split into two classes by total
+  chunk count (single-chunk vs multi-chunk); each class has a head, the
+  earliest-submitted ticket still holding pending chunks.  The two heads
+  share a batch whenever one chunk of each fits, otherwise the head that
+  has already skipped a batch wins the next one, so neither class can be
+  starved.
 * Cancelling a document never delivers a partial or in-flight vector, while
   other documents sharing the same forward pass complete normally.
 """
@@ -105,6 +109,9 @@ class BatchRecord:
     completed_jobs: list[str] = field(default_factory=list)
     cancelled_jobs: list[str] = field(default_factory=list)
     padding_ratio: float = 0.0
+    # Ticket ids participating in this batch, in first-chunk appearance
+    # order (the UI shows which tickets a batch worked on).
+    job_ids: list[str] = field(default_factory=list)
 
     def view(self) -> dict:
         return {
@@ -125,6 +132,7 @@ class BatchRecord:
                 else 0.0
             ),
             "tasks": self.tasks,
+            "job_ids": list(self.job_ids),
             "distinct_jobs": self.distinct_jobs,
             "discarded_chunks": self.discarded_chunks,
             "completed_jobs": list(self.completed_jobs),
@@ -186,6 +194,12 @@ class InferenceEngine:
         self._worker: asyncio.Task | None = None
         self._batch_number = 0
         self._seq = 0
+        # Consecutive batches skipped by each class *head*.  Tracked per
+        # class (not per ticket) so the count survives a head change: when one
+        # multi-chunk ticket's window fills and the next ticket becomes head,
+        # the class keeps its place in the alternation instead of resetting.
+        # A head may miss at most one batch, so values stay 0 or 1.
+        self._head_misses: dict[str, int] = {"single": 0, "multi": 0}
         # Cumulative counters survive the bounded batch history.
         self._totals = {
             "batches_shared": 0,
@@ -315,6 +329,9 @@ class InferenceEngine:
                 task for task in self._pending if task.job_id != job_id
             )
             dropped = before - len(self._pending)
+            # The head-skip counters are per class, not per ticket, so a
+            # cancellation needs no counter change: the next waiting ticket
+            # simply becomes that class's head on the following batch.
 
             job.status = "cancelled"
             job.cancelled_at = _utcnow()
@@ -407,68 +424,115 @@ class InferenceEngine:
             if not self._pending:
                 return None
 
-            pending = list(self._pending)  # deque order == FIFO
             limit = self.config.batch_token_limit
             max_size = self.config.max_batch_size
 
-            fresh = [task for task in pending if task.index == 0]
-            continuation = [task for task in pending if task.index > 0]
+            # Pending chunks grouped per ticket.  ChunkTasks are appended in
+            # submission order, so dict order is oldest ticket first.
+            by_job: dict[str, list[ChunkTask]] = {}
+            for task in self._pending:
+                by_job.setdefault(task.job_id, []).append(task)
 
-            def remaining(task: ChunkTask) -> int:
-                job = self._jobs.get(task.job_id)
-                return job.remaining_chunks if job else 0
-
-            # Shortest remaining work first: a newly arrived short ticket is
-            # served promptly and can finish while a long ticket drains.
-            fresh.sort(key=lambda t: (remaining(t), t.index))
-            continuation.sort(key=lambda t: (remaining(t), t.index))
-
-            if max_size == 1:
-                # No spare slot: strict FIFO is the only fair policy.
-                scheduled = pending
-            else:
-                # Reserve one slot for the oldest continuation so a steady
-                # stream of fresh tickets cannot starve a long ticket.
-                reserved = [continuation[0]] if continuation else []
-                reserved_ids = {id(task) for task in reserved}
-                scheduled = (
-                    reserved
-                    + [t for t in fresh if id(t) not in reserved_ids]
-                    + [t for t in continuation if id(t) not in reserved_ids]
+            def next_pending(job_id: str) -> ChunkTask | None:
+                """Lowest-index not-yet-chosen pending chunk of a ticket."""
+                pending = (
+                    task
+                    for task in by_job[job_id]
+                    if (task.job_id, task.index) not in chosen_keys
                 )
+                return min(pending, key=lambda task: task.index, default=None)
+
+            def class_head(single: bool) -> tuple[str, ChunkTask] | None:
+                """Oldest-submitted waiting ticket of one chunk-count class.
+
+                Single-chunk tickets (``chunk_count == 1``) and multi-chunk
+                tickets each keep their own queue head.
+                """
+                for job_id, tasks in by_job.items():
+                    job = self._jobs[job_id]
+                    if (job.chunk_count == 1) is single and tasks:
+                        return job_id, min(tasks, key=lambda task: task.index)
+                return None
 
             chosen: list[ChunkTask] = []
-            chosen_ids: set[int] = set()
+            chosen_keys: set[tuple[str, int]] = set()
             max_len = 0
 
-            def try_add(task: ChunkTask) -> bool:
-                nonlocal max_len
-                if id(task) in chosen_ids:
-                    return False
+            def fits(task: ChunkTask) -> bool:
                 if len(chosen) >= max_size:
                     return False
                 job = self._jobs[task.job_id]
                 length = self._chunk_length(job, task.index)
-                candidate_max = max(max_len, length)
                 # Hard rule: padded positions (rows x widest row) <= limit.
-                if (len(chosen) + 1) * candidate_max > limit:
-                    return False
-                chosen.append(task)
-                chosen_ids.add(id(task))
-                max_len = candidate_max
-                return True
+                # Recompute against the *post-addition* width: a wider row
+                # raises the padding of every row already in the batch.
+                new_max_len = max(max_len, length)
+                return (len(chosen) + 1) * new_max_len <= limit
 
-            # Two passes: a wide chunk that did not fit after narrow ones may
-            # still fit once the batch's widest row is established.
-            for task in scheduled:
-                try_add(task)
-            for task in scheduled:
-                if id(task) not in chosen_ids:
-                    try_add(task)
+            def add(task: ChunkTask) -> None:
+                nonlocal max_len
+                job = self._jobs[task.job_id]
+                max_len = max(max_len, self._chunk_length(job, task.index))
+                chosen.append(task)
+                chosen_keys.add((task.job_id, task.index))
+
+            single_head = class_head(single=True)
+            multi_head = class_head(single=False)
+
+            if single_head is not None and multi_head is not None:
+                s_id, s_task = single_head
+                m_id, m_task = multi_head
+                # Both classes wait: share the batch only when the two heads
+                # fit *together from an empty batch*.  Testing from the empty
+                # base is essential: a narrow row added first would otherwise
+                # hide the padding cost of a wider sibling.
+                s_len = self._chunk_length(self._jobs[s_id], s_task.index)
+                m_len = self._chunk_length(self._jobs[m_id], m_task.index)
+                pair_width = max(s_len, m_len)
+                pair_fits = max_size >= 2 and 2 * pair_width <= limit
+                if pair_fits:
+                    add(s_task)
+                    add(m_task)
+                else:
+                    # The batch can only serve one head.  The head whose class
+                    # already skipped the previous batch goes first; ties
+                    # break on submission sequence.  No head can miss twice.
+                    candidates = [
+                        ("multi", m_id, m_task),
+                        ("single", s_id, s_task),
+                    ]
+                    candidates.sort(
+                        key=lambda item: (
+                            -self._head_misses[item[0]],
+                            self._jobs[item[1]].seq,
+                        )
+                    )
+                    for _, _, task in candidates:
+                        if fits(task):
+                            add(task)
+                            break
+            else:
+                # Only one class is waiting: its head is served first.
+                only = single_head or multi_head
+                if only is not None:
+                    _, task = only
+                    if fits(task):
+                        add(task)
+
+            # Merge whatever capacity remains, round-robin across tickets in
+            # submission order so one ticket cannot hog the spare rows.
+            progressed = True
+            while progressed and len(chosen) < max_size:
+                progressed = False
+                for job_id in by_job:
+                    if len(chosen) >= max_size:
+                        break
+                    task = next_pending(job_id)
+                    if task is not None and fits(task):
+                        add(task)
+                        progressed = True
 
             if not chosen:  # pragma: no cover - chunk width <= limit guarantees one
-                try_add(scheduled[0])
-            if not chosen:
                 return None
 
             chosen_set = set(chosen)
@@ -476,15 +540,32 @@ class InferenceEngine:
                 task for task in self._pending if task not in chosen_set
             )
 
+            # Per-class head bookkeeping: a class whose head is chosen resets
+            # to 0; a class whose head is skipped gains 1.  Because the head
+            # rule always serves a class sitting at 1 first, neither class can
+            # lose two batches in a row, even when its head ticket changes.
+            # A class with nothing pending resets so a later fresh start is fair.
+            for cls, head in (("single", single_head), ("multi", multi_head)):
+                if head is None:
+                    self._head_misses[cls] = 0
+                elif any(task.job_id == head[0] for task in chosen):
+                    self._head_misses[cls] = 0
+                else:
+                    self._head_misses[cls] = 1
+
             self._batch_number += 1
             lengths = [
                 self._chunk_length(self._jobs[task.job_id], task.index)
                 for task in chosen
             ]
             padded = len(chosen) * max(lengths)
-            if padded > limit:  # pragma: no cover - guarded by try_add
+            if padded > limit:  # pragma: no cover - guarded by fits()
                 raise RuntimeError("batch padded positions exceed configured limit")
 
+            job_ids: list[str] = []
+            for task in chosen:
+                if task.job_id not in job_ids:
+                    job_ids.append(task.job_id)
             record = BatchRecord(
                 number=self._batch_number,
                 started_at=_utcnow(),
@@ -500,6 +581,7 @@ class InferenceEngine:
                     for task, length in zip(chosen, lengths)
                 ],
                 distinct_jobs=len({task.job_id for task in chosen}),
+                job_ids=job_ids,
             )
             record.padding_ratio = (
                 (padded - record.valid_tokens) / padded if padded else 0.0

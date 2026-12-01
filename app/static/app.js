@@ -220,9 +220,12 @@ function renderBatches() {
 
   for (const b of state.batches) {
     const tr = el("tr", b.state === "running" ? "active-batch" : "");
+    const jobCell = el("td", "job-ids", (b.job_ids || []).join(", ") || "-");
+    jobCell.title = (b.job_ids || []).join("\n");
     tr.append(
       el("td", "num", String(b.number)),
       el("td", "", b.state === "running" ? "运行中" : "已完成"),
+      jobCell,
       el("td", "num", `${fmtInt(b.padded_positions)} / ${fmtInt(b.capacity)}`),
       el("td", "num", fmtInt(b.valid_tokens)),
       el("td", "num", fmtPct(b.padding_ratio)),
